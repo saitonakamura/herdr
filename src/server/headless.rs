@@ -430,6 +430,8 @@ impl HeadlessServer {
                 let _ = quit_notify.try_send(ServerEvent::QuitSignal);
             },
         );
+        // Reader waits read nothing while the host sleeps (073); polled, the loop ticks anyway.
+        let mut host_power = crate::platform::HostPowerMonitor::start(true);
 
         let mut needs_render = true;
         let mut needs_full_render = true;
@@ -517,6 +519,9 @@ impl HeadlessServer {
             }
 
             // 6. Handle scheduled tasks.
+            while let Some(event) = host_power.try_recv() {
+                self.app.host_power_event(event);
+            }
             let now = Instant::now();
             if self.handle_scheduled_tasks_headless(now, needs_render) {
                 needs_render = true;

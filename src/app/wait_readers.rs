@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 /// One read may take this long before its process group is killed and it counts as failed.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Failed reads in a row that fire a wait as `failed: source unreachable`.
+/// Failed reads in a row the source answered (not offline ones) that fire a wait as
+/// `failed: source unreachable`; offline failures never fire it, only the deadline does (073).
 pub(crate) const READ_ERROR_LIMIT: u32 = 3;
 /// Reads running at once; more wait for the next tick.
 pub(crate) const READS_IN_FLIGHT_LIMIT: usize = 16;
@@ -55,13 +56,23 @@ impl Vocabulary {
     }
 }
 
+/// Why a read failed: the reader could not reach anything, or the source answered with an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    /// A timeout, DNS, a refused connection, a reader that never answered: says nothing about the
+    /// source, so it never fires the wait.
+    Offline,
+    /// The source answered with an error (a 404, an auth refusal), or the reader did not say.
+    Source,
+}
+
 /// What one run of a reader said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReadOutcome {
     /// It reached the source, which is in this state; the reader may also name the kind's states.
     Read(String, Option<Vocabulary>),
-    /// It could not reach the source this time (exit 1, a timeout, unreadable output).
-    Failed(String),
+    /// It could not read the source this time (exit 1, a timeout, unreadable output).
+    Failed(String, FailureKind),
     /// It cannot read this source at all (exit 2): retrying will not help.
     Refused(String),
 }
@@ -71,8 +82,10 @@ pub(crate) fn liveness_window(interval: Duration) -> Duration {
     (interval * 3).max(interval + READ_TIMEOUT)
 }
 
-/// Reads a reader's exit code and output per the read contract: `{ok, state, error}` on the
-/// last line of stdout, exit 0 a read, 2 a source it cannot read, anything else a failed read.
+/// Reads a reader's exit code and output per the read contract: `{ok, state, error, error_kind}`
+/// on the last line of stdout, exit 0 a read, 2 a source it cannot read, anything else a failed
+/// read. A failure is offline when the reader says `error_kind: "offline"`, or when it printed no
+/// answer at all; one with an answer that names no kind counts as the source's.
 pub(crate) fn parse_read_output(exit_code: Option<i32>, stdout: &str, stderr: &str) -> ReadOutcome {
     let answer = stdout
         .lines()
@@ -100,6 +113,12 @@ pub(crate) fn parse_read_output(exit_code: Option<i32>, stdout: &str, stderr: &s
             })
             .unwrap_or(fallback)
     };
+    let kind = match field("error_kind").as_deref() {
+        Some("offline") => FailureKind::Offline,
+        Some(_) => FailureKind::Source,
+        None if answer.is_some() => FailureKind::Source,
+        None => FailureKind::Offline,
+    };
     match exit_code {
         Some(0) => {
             let ok = answer
@@ -110,12 +129,14 @@ pub(crate) fn parse_read_output(exit_code: Option<i32>, stdout: &str, stderr: &s
                 (Some(true), Some(state)) => {
                     ReadOutcome::Read(state, answer.as_ref().and_then(vocabulary))
                 }
-                _ => ReadOutcome::Failed(complaint("the reader printed no state".to_owned())),
+                _ => ReadOutcome::Failed(complaint("the reader printed no state".to_owned()), kind),
             }
         }
         Some(2) => ReadOutcome::Refused(complaint("the reader cannot read this source".to_owned())),
-        Some(code) => ReadOutcome::Failed(complaint(format!("the reader exited with {code}"))),
-        None => ReadOutcome::Failed(complaint("the reader was killed".to_owned())),
+        Some(code) => {
+            ReadOutcome::Failed(complaint(format!("the reader exited with {code}")), kind)
+        }
+        None => ReadOutcome::Failed(complaint("the reader was killed".to_owned()), kind),
     }
 }
 
@@ -147,6 +168,8 @@ struct Slot {
     due: Instant,
     last_landed: Instant,
     in_flight: bool,
+    /// When the read in flight started.
+    started_at: Option<Instant>,
     /// Quick re-reads left: a declared wait gets QUICK_REREADS until a read succeeds.
     rereads: u8,
 }
@@ -173,6 +196,7 @@ impl ReaderSchedule {
                 due: now,
                 last_landed: now,
                 in_flight: false,
+                started_at: None,
                 rereads: 0,
             },
         );
@@ -252,26 +276,32 @@ impl ReaderSchedule {
         self.in_flight < READS_IN_FLIGHT_LIMIT
     }
 
-    pub(crate) fn started(&mut self, wait_id: u64) {
+    pub(crate) fn started(&mut self, wait_id: u64, now: Instant) {
         if let Some(slot) = self.slots.get_mut(&wait_id) {
             if !slot.in_flight {
                 slot.in_flight = true;
+                slot.started_at = Some(now);
                 self.in_flight += 1;
             }
         }
     }
 
-    /// A read came back; false when the wait was no longer watched.
-    pub(crate) fn landed(&mut self, wait_id: u64, now: Instant) -> bool {
-        let Some(slot) = self.slots.get_mut(&wait_id) else {
-            return false;
-        };
+    /// A read came back: when it started, or None when the wait was no longer watched.
+    pub(crate) fn landed(&mut self, wait_id: u64, now: Instant) -> Option<Instant> {
+        let slot = self.slots.get_mut(&wait_id)?;
         if slot.in_flight {
             slot.in_flight = false;
             self.in_flight -= 1;
         }
         slot.last_landed = now;
-        true
+        Some(slot.started_at.take().unwrap_or(now))
+    }
+
+    /// A look skipped while the host sleeps: the liveness window does not count the time asleep.
+    pub(crate) fn excuse(&mut self, wait_id: u64, now: Instant) {
+        if let Some(slot) = self.slots.get_mut(&wait_id) {
+            slot.last_landed = slot.last_landed.max(now);
+        }
     }
 
     #[cfg(test)]
@@ -279,6 +309,84 @@ impl ReaderSchedule {
         let mut ids: Vec<u64> = self.slots.keys().copied().collect();
         ids.sort_unstable();
         ids
+    }
+}
+
+/// A wall clock that ran this much further than the monotonic one between two looks means the
+/// host slept in between: the monotonic clock stops while it sleeps, on macOS and linux alike.
+const SLEEP_GAP_MS: u64 = 10_000;
+/// After a wake, reads wait this long for the network to come back.
+pub(crate) const WAKE_GRACE: Duration = Duration::from_secs(30);
+/// While the host sleeps, due looks are put off this long at a time.
+const ASLEEP_RECHECK: Duration = Duration::from_secs(30);
+/// Awake this long since the last sign of sleep, with no wake reported, is no DarkWake: the wake
+/// notification was missed, and reads start again.
+const ASLEEP_STUCK: Duration = Duration::from_secs(15 * 60);
+
+/// Whether the host is awake enough to read sources (073). Nothing is read between a suspend and
+/// the full wake after it, which on macOS skips Power Nap's DarkWakes: IOKit tells applications
+/// only of a full wake. After a wake, reads give the network `WAKE_GRACE`. A clock gap stands in
+/// for a wake whose notification never came.
+#[derive(Debug, Default)]
+pub(crate) struct ReadGate {
+    /// The last look at the clocks: monotonic, and wall in Unix milliseconds.
+    last_sample: Option<(Instant, u64)>,
+    /// A suspend was reported and no full wake since: when the host last showed signs of sleep.
+    asleep: Option<Instant>,
+    grace_until: Option<Instant>,
+    /// When the host last woke, as far as this server could tell.
+    last_woke: Option<Instant>,
+}
+
+impl ReadGate {
+    pub(crate) fn power_event(&mut self, event: crate::platform::HostPowerEvent, now: Instant) {
+        use crate::platform::HostPowerEvent::*;
+        match event {
+            // An automatic resume (Windows) is maintenance until the user is back.
+            Suspend | AutomaticResume => self.asleep = Some(now),
+            // logind does not tell a user wake from maintenance; linux has no DarkWake.
+            InteractiveResume | UnclassifiedResume => {
+                self.asleep = None;
+                self.last_woke = Some(now);
+                self.grace_until = Some(now + WAKE_GRACE);
+            }
+        }
+    }
+
+    /// Looks at the clocks: a wall clock that ran ahead of the monotonic one means the host slept.
+    pub(crate) fn sample(&mut self, now: Instant, wall_ms: u64) {
+        if let Some((mono, wall)) = self.last_sample {
+            let mono_ms =
+                u64::try_from(now.saturating_duration_since(mono).as_millis()).unwrap_or(u64::MAX);
+            if wall_ms.saturating_sub(wall).saturating_sub(mono_ms) > SLEEP_GAP_MS {
+                self.last_woke = Some(now);
+                match self.asleep {
+                    Some(_) => self.asleep = Some(now),
+                    None => self.grace_until = Some(now + WAKE_GRACE),
+                }
+            }
+        }
+        self.last_sample = Some((now, wall_ms));
+        if self
+            .asleep
+            .is_some_and(|since| now.saturating_duration_since(since) >= ASLEEP_STUCK)
+        {
+            tracing::debug!("no wake reported after a suspend; reading wait sources again");
+            self.asleep = None;
+        }
+    }
+
+    /// None when reads may run now, or when to look again.
+    pub(crate) fn closed_until(&self, now: Instant) -> Option<Instant> {
+        if self.asleep.is_some() {
+            return Some(now + ASLEEP_RECHECK);
+        }
+        self.grace_until.filter(|until| *until > now)
+    }
+
+    /// Whether a read that started then ran across a sleep.
+    pub(crate) fn spanned_sleep(&self, started: Instant) -> bool {
+        self.last_woke.is_some_and(|woke| started < woke)
     }
 }
 
@@ -311,11 +419,21 @@ pub(crate) async fn run_read(request: ReadRequest) -> ReadOutcome {
     command.kill_on_drop(true);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(err) => return ReadOutcome::Failed(format!("could not start the reader: {err}")),
+        Err(err) => {
+            return ReadOutcome::Failed(
+                format!("could not start the reader: {err}"),
+                FailureKind::Source,
+            )
+        }
     };
     let mut process_group = match crate::platform::StatusCommandGuard::new(&child) {
         Ok(guard) => guard,
-        Err(err) => return ReadOutcome::Failed(format!("could not supervise the reader: {err}")),
+        Err(err) => {
+            return ReadOutcome::Failed(
+                format!("could not supervise the reader: {err}"),
+                FailureKind::Source,
+            )
+        }
     };
     let stdout = tokio::spawn(read_capped(child.stdout.take()));
     let stderr = tokio::spawn(read_capped(child.stderr.take()));
@@ -326,11 +444,13 @@ pub(crate) async fn run_read(request: ReadRequest) -> ReadOutcome {
     let stderr = stderr.await.unwrap_or_default();
     match status {
         Ok(Ok(status)) => parse_read_output(status.code(), &stdout, &stderr),
-        Ok(Err(err)) => ReadOutcome::Failed(format!("the reader failed: {err}")),
-        Err(_) => ReadOutcome::Failed(format!(
-            "the reader timed out after {}s",
-            request.timeout.as_secs()
-        )),
+        Ok(Err(err)) => {
+            ReadOutcome::Failed(format!("the reader failed: {err}"), FailureKind::Source)
+        }
+        Err(_) => ReadOutcome::Failed(
+            format!("the reader timed out after {}s", request.timeout.as_secs()),
+            FailureKind::Offline,
+        ),
     }
 }
 
@@ -404,23 +524,23 @@ mod tests {
                 "{\"ok\":false,\"error\":\"gh: not logged in\"}",
                 ""
             ),
-            ReadOutcome::Failed("gh: not logged in".into())
+            ReadOutcome::Failed("gh: not logged in".into(), FailureKind::Source)
         );
         assert_eq!(
             parse_read_output(Some(0), "not json", ""),
-            ReadOutcome::Failed("the reader printed no state".into())
+            ReadOutcome::Failed("the reader printed no state".into(), FailureKind::Offline)
         );
         assert_eq!(
             parse_read_output(Some(1), "{\"ok\":false,\"error\":\"timeout\"}", "ignored"),
-            ReadOutcome::Failed("timeout".into())
+            ReadOutcome::Failed("timeout".into(), FailureKind::Source)
         );
         assert_eq!(
             parse_read_output(Some(1), "", "glab: 502\n"),
-            ReadOutcome::Failed("glab: 502".into())
+            ReadOutcome::Failed("glab: 502".into(), FailureKind::Offline)
         );
         assert_eq!(
             parse_read_output(Some(7), "", ""),
-            ReadOutcome::Failed("the reader exited with 7".into())
+            ReadOutcome::Failed("the reader exited with 7".into(), FailureKind::Offline)
         );
         assert_eq!(
             parse_read_output(
@@ -432,7 +552,87 @@ mod tests {
         );
         assert_eq!(
             parse_read_output(None, "", ""),
-            ReadOutcome::Failed("the reader was killed".into())
+            ReadOutcome::Failed("the reader was killed".into(), FailureKind::Offline)
+        );
+    }
+
+    #[test]
+    fn a_failure_is_offline_when_the_reader_says_so_or_never_answered() {
+        let failed = |stdout: &str| match parse_read_output(Some(1), stdout, "") {
+            ReadOutcome::Failed(_, kind) => kind,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            failed(r#"{"ok":false,"error":"curl: (6)","error_kind":"offline"}"#),
+            FailureKind::Offline
+        );
+        assert_eq!(
+            failed(r#"{"ok":false,"error":"404 Project Not Found","error_kind":"source"}"#),
+            FailureKind::Source
+        );
+        assert_eq!(
+            failed(r#"{"ok":false,"error":"gh: not logged in","error_kind":null}"#),
+            FailureKind::Source,
+            "an answer that names no kind is the source's"
+        );
+        assert_eq!(failed(""), FailureKind::Offline, "no answer at all");
+        assert_eq!(
+            parse_read_output(
+                Some(0),
+                r#"{"ok":true,"state":"open","error":null,"error_kind":null}"#,
+                ""
+            ),
+            ReadOutcome::Read("open".into(), None)
+        );
+    }
+
+    #[test]
+    fn the_gate_closes_from_suspend_to_full_wake_and_then_for_the_grace() {
+        use crate::platform::HostPowerEvent::*;
+        let start = Instant::now();
+        let secs = Duration::from_secs;
+        let mut gate = ReadGate::default();
+        gate.sample(start, 1_000_000);
+        assert_eq!(gate.closed_until(start), None);
+
+        gate.power_event(Suspend, start);
+        // a DarkWake: the wall clock ran an hour ahead, no wake was reported
+        let dark = start + secs(1);
+        gate.sample(dark, 1_000_000 + 3_600_000);
+        assert_eq!(gate.closed_until(dark), Some(dark + ASLEEP_RECHECK));
+        assert!(gate.spanned_sleep(start), "a read from before the sleep");
+
+        let woke = dark + secs(40);
+        gate.power_event(InteractiveResume, woke);
+        assert_eq!(gate.closed_until(woke), Some(woke + WAKE_GRACE));
+        assert_eq!(gate.closed_until(woke + WAKE_GRACE), None);
+        assert!(!gate.spanned_sleep(woke));
+    }
+
+    #[test]
+    fn a_clock_gap_with_no_power_event_is_a_wake_and_a_stuck_suspend_heals() {
+        use crate::platform::HostPowerEvent::*;
+        let start = Instant::now();
+        let secs = Duration::from_secs;
+        let mut gate = ReadGate::default();
+        gate.sample(start, 0);
+        gate.sample(start + secs(5), 5_000 + SLEEP_GAP_MS);
+        assert_eq!(
+            gate.closed_until(start + secs(5)),
+            None,
+            "a small step is no sleep"
+        );
+        let woke = start + secs(6);
+        gate.sample(woke, 7_200_000);
+        assert_eq!(gate.closed_until(woke), Some(woke + WAKE_GRACE));
+
+        gate.power_event(Suspend, woke);
+        let later = woke + ASLEEP_STUCK;
+        gate.sample(later, 7_200_000 + ASLEEP_STUCK.as_millis() as u64);
+        assert_eq!(
+            gate.closed_until(later),
+            None,
+            "awake this long after a suspend, the wake notice was missed"
         );
     }
 
@@ -461,20 +661,24 @@ mod tests {
             "a look is handed out once"
         );
 
-        schedule.started(1);
+        schedule.started(1, start);
         schedule.reschedule(1, start + Duration::from_secs(60));
         assert!(schedule.in_flight(1));
         assert_eq!(schedule.next_due(), Some(start + Duration::from_secs(5)));
 
         let later = start + Duration::from_secs(3);
-        assert!(schedule.landed(1, later));
+        assert_eq!(schedule.landed(1, later), Some(start));
         assert!(!schedule.in_flight(1));
         assert_eq!(schedule.last_landed(1), Some(later));
         assert!(schedule.has_room());
 
-        schedule.started(2);
+        schedule.started(2, start);
         schedule.remove(2);
-        assert!(!schedule.landed(2, later), "a removed wait is not watched");
+        assert_eq!(
+            schedule.landed(2, later),
+            None,
+            "a removed wait is not watched"
+        );
         assert_eq!(schedule.in_flight, 0);
         assert_eq!(schedule.watched(), vec![1]);
     }
@@ -518,7 +722,7 @@ mod tests {
         .await;
         assert_eq!(
             slow,
-            ReadOutcome::Failed("the reader timed out after 0s".into())
+            ReadOutcome::Failed("the reader timed out after 0s".into(), FailureKind::Offline)
         );
         assert!(started.elapsed() < Duration::from_secs(10));
         let child = std::fs::read_to_string(&pid_file).unwrap();

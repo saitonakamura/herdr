@@ -39,3 +39,69 @@ Done: a click on a herdr notification from a desktop with another kitty window o
 ## Parent
 
 [000-map](./000-map.md)
+
+## Resolution
+
+**Choice: kitty's remote control `focus-window`, sent by the client over its own
+tty, with no socket.** After a click is matched to its target, the macOS client
+writes `ESC P @kitty-cmd {"cmd":"focus-window","version":[0,14,2],"no_response":true} ESC \`
+to its stdout when it runs in kitty (`src/platform/macos/notifications.rs`,
+`foreground_desktop_notification_host`, a no-op on macOS until now). With no
+`match`, kitty focuses the window the request arrived from, which is the herdr
+client's window. terminal-notifier's `-activate` still runs first, so kitty is
+brought forward in every case.
+
+Why, from kitty 0.49.2's `boss.py`/`remote_control.py` and measurements in a
+throwaway `kitty --config NONE` instance (never the live kitty):
+
+- **Off, as on this mac today: nothing changes.** kitty answers every request
+  with `ESC P @kitty-cmd {"ok": false, "error": "Remote control is disabled"} ESC \`,
+  even with `no_response`. herdr's host input framer keeps the reply whole, and
+  the parser drops it as an unsupported escape (unit test
+  `kitty_refusing_the_focus_request_types_nothing_into_the_pane`).
+- **The grant can be narrow, and herdr doesn't choose it.** A window opened with
+  `launch --allow-remote-control --remote-control-password '"" focus-window'
+  --remote-control-password '!'` runs `focus-window` and refuses everything else
+  without asking. A global `allow_remote_control password` +
+  `remote_control_password "" focus-window` also works, but an unknown password
+  raises an "Allow remote control?" dialog whose default button is Allow. Both
+  are written up, with that risk, in dotfiles `.issues/herdr-fork/020` for the
+  user to decide. Nothing here enables either.
+- **Accessibility (AX raise), not chosen.** macOS would attribute the grant to
+  kitty, the responsible process for every pane, so every agent could drive
+  every app's UI. AX also lists a process's windows on the current desktop only,
+  so it can't find the window this ticket needs without private API. Not built
+  or tested.
+- **terminal-notifier and app-level activation** were ruled out in the Question.
+
+Live check, throwaway kitty plus a throwaway `delivery = "system"` session on
+the debug build: a background tab's agent reported blocked, and its
+notification's `-execute` command was run by hand.
+
+- With remote control off, focus moved to the pane, the pane (running `cat -v`)
+  received no bytes, and the client log shows kitty's refusal dropped.
+- In a per-window-granted window, focus moved and kitty sent nothing back,
+  because it accepted the request.
+
+The screen was locked, so the desktop switch itself was not observed: that is
+the user's click test below.
+
+Other terminals keep `-activate` alone. Not built: iTerm2 and Terminal.app would
+need Apple Events (an Automation grant) to select the window by its tty. iTerm2
+also documents an OSC 1337 `StealFocus`, untested. No equivalent was found for
+Ghostty.
+
+**Click test (user, primary mac)**, once dotfiles 020 is applied (option A or B):
+
+1. Install a build with this PR (`scripts/dogfood.sh build <PR#>`), then
+   `herdr --session fork server stop` and `hf` in a kitty window opened the new
+   way. From a plain shell in that window, `kitten @ focus-window` exits 0.
+2. Put that window on desktop 1 and another kitty window on desktop 2, with
+   `delivery = "system"`.
+3. Make an agent in a background tab go blocked or done. Click its notification
+   from desktop 2. Expected: macOS switches to desktop 1, and herdr shows the
+   pane.
+4. Detach the client, then click a notification. Expected: kitty comes forward
+   on the current desktop, as today.
+5. Without the kitty change, step 3 behaves as before: the tab switches and you
+   stay on desktop 2.

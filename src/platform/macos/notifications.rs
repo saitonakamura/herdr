@@ -7,7 +7,7 @@
 //! replaces the last, and removal clears it from Notification Center.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,8 +76,30 @@ pub(crate) fn remove_desktop_notification(key: &str) -> io::Result<()> {
     .map(|_| ())
 }
 
-/// The helper raises the terminal itself on click, before herdr hears of it.
-pub(crate) fn foreground_desktop_notification_host() {}
+const KITTY_BUNDLE_ID: &str = "net.kovidgoyal.kitty";
+
+/// kitty's remote control request to focus the window it arrives from: no `match`, so kitty
+/// targets the sender. It travels over the client's own tty, so it needs no socket.
+const KITTY_FOCUS_OWN_WINDOW: &[u8] =
+    b"\x1bP@kitty-cmd{\"cmd\":\"focus-window\",\"version\":[0,14,2],\"no_response\":true}\x1b\\";
+
+/// The helper's `-activate` raises the terminal app, but on the current desktop. Raising the
+/// window this client runs in takes macOS to that window's desktop, and only kitty offers it
+/// without a grant to herdr. kitty runs the request only where remote control allows
+/// `focus-window`; elsewhere it replies with an error that host input parsing drops.
+pub(crate) fn foreground_desktop_notification_host() {
+    if super::detected_terminal_bundle_identifier() != Some(KITTY_BUNDLE_ID) {
+        return;
+    }
+    if let Err(err) = write_kitty_focus_request(&mut io::stdout()) {
+        tracing::debug!(err = %err, "failed to ask kitty to focus the client's window");
+    }
+}
+
+fn write_kitty_focus_request(writer: &mut impl Write) -> io::Result<()> {
+    writer.write_all(KITTY_FOCUS_OWN_WINDOW)?;
+    writer.flush()
+}
 
 fn fall_back(title: &str, body: Option<&str>) {
     if let Err(err) = super::show_desktop_notification(title, body) {
@@ -299,6 +321,40 @@ mod tests {
         assert!(args
             .last()
             .is_some_and(|execute| execute.ends_with("'/tmp/with space/herdr-notify-42.sock'")));
+    }
+
+    #[test]
+    fn kitty_focus_request_targets_the_sending_window_without_a_reply() {
+        let mut written = Vec::new();
+        write_kitty_focus_request(&mut written).expect("write");
+
+        let payload = written
+            .strip_prefix(b"\x1bP@kitty-cmd")
+            .and_then(|rest| rest.strip_suffix(b"\x1b\\"))
+            .expect("a kitty-cmd DCS");
+        let command: serde_json::Value = serde_json::from_slice(payload).expect("json");
+        assert_eq!(command["cmd"], "focus-window");
+        assert_eq!(command["no_response"], true);
+        assert!(command["version"].is_array());
+        assert!(command.get("match").is_none());
+        assert!(command.get("payload").is_none());
+    }
+
+    #[test]
+    fn kitty_refusing_the_focus_request_types_nothing_into_the_pane() {
+        // kitty 0.49 sends this even with no_response while remote control is off.
+        let reply =
+            b"\x1bP@kitty-cmd{\"ok\": false, \"error\": \"Remote control is disabled\"}\x1b\\";
+        let mut framer = crate::raw_input::RawInputByteFramer::for_host_input();
+        let mut chunks = framer.push(reply);
+        chunks.extend(framer.flush_timeout());
+
+        assert_eq!(chunks, [reply.to_vec()]);
+        let events = crate::raw_input::parse_framed_input(&chunks[0]);
+        assert!(matches!(
+            events.as_slice(),
+            [crate::raw_input::RawInputEvent::Unsupported]
+        ));
     }
 
     #[test]

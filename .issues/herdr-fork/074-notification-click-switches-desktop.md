@@ -1,13 +1,13 @@
 ---
 id: herdr-fork-notification-click-switches-desktop
 title: A notification click raises the terminal window herdr runs in, on its own desktop
-status: open
+status: in-progress
 labels:
   - wayfinder:task
 parent: herdr-fork-map
 blocked_by:
 assignee: saitonakamura
-claimed_by:
+claimed_by: macos/w1:p2J/92afcda1-ced9-4142-9533-1a05b0d2c178
 ---
 
 ## Question

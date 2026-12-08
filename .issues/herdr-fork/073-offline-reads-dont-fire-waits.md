@@ -1,13 +1,13 @@
 ---
 id: herdr-fork-offline-reads-dont-fire-waits
 title: Reader waits fire "source unreachable" when the laptop sleeps or loses network
-status: open
+status: in-progress
 labels:
   - wayfinder:task
 parent: herdr-fork-map
 blocked_by:
 assignee: saitonakamura
-claimed_by:
+claimed_by: macos/w1:p2G/61bcea2d-cdba-418b-9ce8-29389580c0c9
 ---
 
 ## Question

@@ -55,6 +55,15 @@ windows, and each one can spend an attempt with the lid closed.
   (stock readers, older loom), herdr classifies what it can see itself: its own read timeout, and a
   reader that never answered.
 
+## The wait JSON loom reads (2026-12-08)
+
+Asked for by the loom cockpit, from [loom 135 offline reads](https://github.com/saitonakamura/dotfiles/blob/master/.issues/loom/135-reader-classifies-offline.md) (closed, `df2698f`). Its readers now answer `error_kind`: `null`, `offline` or `source`.
+
+- **`offline_errors`** goes beside `errors` in `wait_info`. It counts the failed reads in the current run of `errors` that were offline, so `offline_errors <= errors`. A good read resets both to 0. Like `errors`, it is left out when 0 (`is_zero`), so a reader treats a missing field as 0.
+- **What counts as offline:** an `error_kind` of `offline` when the reader names one. When it doesn't, herdr's own read timeout and a reader that never answered count as offline, and every other failure counts as `source`.
+- **loom's check against it:** loom 135 adds a test-only invariant, `offline-never-fires`, which reads `offline_errors == errors` on fired waits. If this ticket renames the field, tell the loom cockpit and the invariant follows. loom makes it live once its suite runs clean on a herdr with 073.
+- **Where that check can be wrong:** a wait that fires for another reason, such as its deadline or its node closing, can legitimately fire while its reads are failing offline. So can a wait that fires unreachable after the long awake-and-online stretch decided above. The check should look only at `source unreachable` fires, and the second case still breaks it unless that stretch is simply the deadline.
+
 ## Check
 
 - **Tests:**

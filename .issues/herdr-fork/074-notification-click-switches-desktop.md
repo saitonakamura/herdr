@@ -1,13 +1,13 @@
 ---
 id: herdr-fork-notification-click-switches-desktop
 title: A notification click raises the terminal window herdr runs in, on its own desktop
-status: in-progress
+status: closed
 labels:
   - wayfinder:task
 parent: herdr-fork-map
 blocked_by:
 assignee: saitonakamura
-claimed_by: macos/w1:p2J/92afcda1-ced9-4142-9533-1a05b0d2c178
+claimed_by: macos/92afcda1-ced9-4142-9533-1a05b0d2c178
 ---
 
 ## Question
@@ -83,25 +83,29 @@ notification's `-execute` command was run by hand.
 - In a per-window-granted window, focus moved and kitty sent nothing back,
   because it accepted the request.
 
-The screen was locked, so the desktop switch itself was not observed: that is
-the user's click test below.
+The screen was locked, so the desktop switch itself was not observed then. The
+user's click test below observed it.
 
 Other terminals keep `-activate` alone. Not built: iTerm2 and Terminal.app would
 need Apple Events (an Automation grant) to select the window by its tty. iTerm2
 also documents an OSC 1337 `StealFocus`, untested. No equivalent was found for
 Ghostty.
 
-**Click test (user, primary mac)**, once dotfiles 020 is applied (option A or B):
+**Click test, passed (user, primary mac, 2026-12-10).** The user chose option A of
+dotfiles 020, applied in dotfiles `3b668a6`: the kitty startup window and
+cmd+n / cmd+t / cmd+enter open windows that allow `focus-window` alone. Fork
+server restarted on `scripts/dogfood.sh build 69` (origin/master `e9804fc6` +
+this branch `c9d2a21c`), `hf` in a cmd+n window on desktop 1, another kitty
+window on desktop 2, `delivery = "system"`.
 
-1. Install a build with this PR (`scripts/dogfood.sh build <PR#>`), then
-   `herdr --session fork server stop` and `hf` in a kitty window opened the new
-   way. From a plain shell in that window, `kitten @ focus-window` exits 0.
-2. Put that window on desktop 1 and another kitty window on desktop 2, with
-   `delivery = "system"`.
-3. Make an agent in a background tab go blocked or done. Click its notification
-   from desktop 2. Expected: macOS switches to desktop 1, and herdr shows the
-   pane.
-4. Detach the client, then click a notification. Expected: kitty comes forward
-   on the current desktop, as today.
-5. Without the kitty change, step 3 behaves as before: the tab switches and you
-   stay on desktop 2.
+- An agent pane in a background tab went blocked. Its notification, clicked from
+  desktop 2: macOS switched to desktop 1 and herdr showed that pane. That meets
+  this ticket's Done.
+- A notification posted while attached, clicked from desktop 2 after the client
+  had detached: kitty came forward on desktop 2, as before.
+- With the client detached, no notification is posted at all, because the
+  client posts them. That was expected.
+
+Without the kitty change (a window opened another way), a click behaves as
+before this ticket: the tab switches and you stay on the desktop you clicked
+from.

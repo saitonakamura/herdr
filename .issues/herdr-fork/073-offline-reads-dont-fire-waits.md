@@ -1,13 +1,13 @@
 ---
 id: herdr-fork-offline-reads-dont-fire-waits
 title: Reader waits fire "source unreachable" when the laptop sleeps or loses network
-status: in-progress
+status: closed
 labels:
   - wayfinder:task
 parent: herdr-fork-map
 blocked_by:
 assignee: saitonakamura
-claimed_by: macos/w1:p2G/61bcea2d-cdba-418b-9ce8-29389580c0c9
+claimed_by: macos/61bcea2d-cdba-418b-9ce8-29389580c0c9
 ---
 
 ## Question
@@ -75,6 +75,87 @@ Asked for by the loom cockpit, from [loom 135 offline reads](https://github.com/
   minutes, open it. The wait is still live, and the waiter wasn't woken.
 - **Notify without waking.** The dotfiles loom 132 live invariant `reader-wait-read` already tells the
   owning root about a reader wait with no good read. Say whether degraded should be its own state there.
+
+## Resolution
+
+Built 2026-12-08 on `fork/073-offline-waits`.
+
+**Unreachable is simply the deadline.** An offline failure never fires a wait, however long the
+stretch: herdr can't tell "awake and online but the source is down" from "on a plane with the lid
+open", and the second is the false wake this ticket is about. So the offline wait stays live until its
+deadline, which every wait has, and fires as `deadline passed` as before. **There is no new reason
+string**: `failed: source unreachable` now only ever follows three source errors in the current run,
+so loom's `offline-never-fires` (`offline_errors == errors` on a `source unreachable` fire) holds as a
+hard rule and loom needs no change. Liveness (`failed: reader dead`) still fires when no read lands
+at all, and the time asleep no longer counts toward it.
+
+**The wait JSON, as the contract asks.** `offline_errors` sits beside `errors` in `wait_info` and in
+the persisted wait, `is_zero`-omitted, `#[serde(default)]`, so a snapshot from before it loads with 0.
+A good read resets both. A failure is offline when:
+
+- the reader answers `error_kind: "offline"` (`"source"`, or an answer line with no kind or `null`,
+  is the source's);
+- the reader printed no answer line at all (exit 1 with only stderr, as stock readers and curl do;
+  killed by a signal), or herdr's own 30 s read timeout ended it;
+- it ran across a sleep, or landed while the host sleeps or within the wake grace, whatever the
+  reader said (a Slack read in flight when the lid closes comes back as a connection error).
+
+A reader that couldn't start counts as the source's, so a broken plugin still surfaces. Three source
+errors in the current run fire, counted as `errors - offline_errors`, so offline ones in between
+neither fire nor reset the run. After an offline failure the next read waits twice the interval when
+the liveness window leaves room for a read that runs to its timeout (a 5 m reader backs off to 10 m;
+a 10 s one can't). The fire message's line reads `failed reads in a row: 5 (2 offline), last: …`.
+
+**Sleep, macOS.** herdr already had a host power monitor (IOKit `IORegisterForSystemPower`,
+`src/platform/macos/power.rs`), used only by the client. The server now runs one too and feeds a
+`ReadGate` (`src/app/wait_readers.rs`): from `kIOMessageSystemWillSleep` to
+`kIOMessageSystemHasPoweredOn` nothing is read. IOKit tells applications only of a *full* wake, so
+Power Nap's DarkWakes stay inside that window and are skipped without telling them apart ourselves.
+After the full wake, reads wait a 30 s grace for the network. Due looks in that time are put off, and
+the liveness window starts again when the gate opens. No new dependency or OS code; mod.rs keeps
+only the shared `HostPowerEvent`.
+
+**The cheap clock as a fallback.** `Instant` stops while the host sleeps (macOS `CLOCK_UPTIME_RAW`,
+linux `CLOCK_MONOTONIC`), the wall clock doesn't. The server compares the two every loop tick
+(≤ 250 ms). A gap over 10 s is a wake: a grace if no suspend was reported, which covers a missed
+notification. On its own it can't tell a DarkWake from a full wake, so it's only the fallback. A
+suspend whose wake never arrives heals after 15 min of monotonic time with no new sign of sleep:
+nightly DarkWakes are ~45 s each and renew it, while a long maintenance wake that outlasts it only
+reads, and offline failures don't fire anyway. An NTP step over 10 s costs one 30 s grace.
+
+**Linux** gets logind's `PrepareForSleep(true/false)` through the same monitor, as `Suspend` and
+`UnclassifiedResume`. logind can't tell a maintenance wake from a user's, and linux has no DarkWake,
+so every resume opens the gate after the grace; the clock gap works there too. **Windows**: a
+`PBT_APMRESUMEAUTOMATIC` keeps the gate closed until `PBT_APMRESUMESUSPEND` (a user is back);
+`Instant` there may count sleep, so the clock fallback may not fire there.
+
+**Notify without waking.** Degraded is no state of its own in herdr: the wait is `live`, and
+`errors > 0` with `offline_errors == errors` *is* the degraded reading. loom 132's `reader-wait-read`
+can word its note from that ("no good read; offline N times, last: …") without a new state. If the
+cockpit wants one, it's a projection on loom's side, not a wait state.
+
+**Checks.** Unit: three (and six) offline failures leave the wait live with `offline_errors`, then a
+read clears both from `wait show`; source errors fire through offline ones in one run; the backoff
+stays inside the liveness window; a suspended host starts no read and doesn't fire `reader dead` over
+four liveness windows of DarkWakes, a read in flight across it counts offline, and reads wait out the
+grace; the gate's suspend/wake/clock-gap/stuck paths; the parser's `error_kind`; an old snapshot
+loads. Live, on a throwaway `repro-073` session with a fake `fake:` reader at 10 s: 6 `offline`
+answers left it live (`errors 6, offline_errors 6`); one `open` read cleared both; two stock
+stderr-only failures counted offline; three `source` answers fired `failed: source unreachable` with
+`errors 5, offline_errors 2`.
+
+**The live lid test is the user's** (needs the build on the work server first):
+
+1. Once the PR is merged and the work herdr server runs a build that has it, declare a reader wait
+   from a work pane, e.g. `loom wait --on mr:<project>!<N> --until merged --deadline 4h --then self`
+   on an open MR, or a Slack thread with `--until replied`. Note its id.
+2. `herdr wait show <id>`: `live`, a recent `last_ok_at_ms`, no `errors`.
+3. Close the lid for 15+ minutes (Power Nap on, as it is).
+4. Open it and, within a minute, `herdr wait show <id>` again: still `live`, no `fired`. Any
+   `errors` there must equal `offline_errors`.
+5. The waiter pane got no `wait <id> fired` message.
+6. About 30 s after the wake, `last_ok_at_ms` moves to now and `errors` clears: reads resumed.
+7. Optional: `pmset -g log | rg -i 'darkwake|wake from'` shows the DarkWakes in the window.
 
 ## Parent
 

@@ -283,13 +283,25 @@ process group (a job object on Windows) that is killed on timeout or when the
 server goes away. The last line of stdout is the answer:
 
 ```json
-{"ok": true, "state": "merged", "error": null}
+{"ok": true, "state": "merged", "error": null, "error_kind": null}
 ```
 
 Exit 0 with `ok` and a `state` is a read; a `state` equal to the wait's
 `--until` satisfies it. Exit 2 means the reader cannot read that source at all,
 and the wait fires at once. Any other exit, a missing state, or a timeout is a
-failed read, and three in a row fire the wait as `failed: source unreachable`.
+failed read. A failed read's `error_kind` says why: `offline` when the reader
+could not reach anything (DNS, a refused connection, its own timeout), `source`
+when the source answered with an error. An offline failure never fires the
+wait; it stays live until its deadline, and its next read waits twice the
+interval while the liveness window leaves room. Without an `error_kind`, a
+failure with no answer line and Herdr's own timeout are offline, and any other
+is the source's. Three failures in a row that are not offline fire the wait as
+`failed: source unreachable`; a read that succeeds resets the run.
+
+Herdr reads nothing while the computer sleeps, including a macOS Power Nap
+dark wake, and for 30 seconds after it wakes, so the network can come back. A
+read that ran across a sleep, or failed in that time, counts as offline, and
+the time asleep does not count toward the liveness window.
 A wait that has just been declared, and has had no read succeed yet, is read
 again 3 seconds after a failed read, twice at most, so a blip at declare time
 is not mistaken for a source the server cannot read. Servers advertise how many

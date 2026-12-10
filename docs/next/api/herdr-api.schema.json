@@ -1579,6 +1579,12 @@
               "description": "It fired to the user, who has not dealt with it yet.",
               "type": "boolean"
             },
+            "offline_errors": {
+              "description": "How many of `errors` were offline: the reader could not reach anything. Only the others\nfire a wait as `failed: source unreachable`; a successful read resets both.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "on": {
               "anyOf": [
                 {
@@ -13096,6 +13102,12 @@
             "needs_user": {
               "description": "It fired to the user, who has not dealt with it yet.",
               "type": "boolean"
+            },
+            "offline_errors": {
+              "description": "How many of `errors` were offline: the reader could not reach anything. Only the others\nfire a wait as `failed: source unreachable`; a successful read resets both.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             },
             "on": {
               "anyOf": [

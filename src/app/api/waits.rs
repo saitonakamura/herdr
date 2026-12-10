@@ -8,7 +8,8 @@ use crate::api::schema::{
 };
 use crate::app::messages::NewMessage;
 use crate::app::wait_readers::{
-    liveness_window, ReadOutcome, ORPHANED_LIVENESS_WINDOW, READ_ERROR_LIMIT,
+    liveness_window, FailureKind, ReadOutcome, ORPHANED_LIVENESS_WINDOW, READ_ERROR_LIMIT,
+    READ_TIMEOUT,
 };
 use crate::app::wait_runs::{
     check_run, parse_run_target, run_alive, run_check_line, run_outcome, run_until, RunUntil,
@@ -297,6 +298,8 @@ impl App {
     /// Starts the reads that are due and fires every live wait whose deadline has passed. Cheap
     /// when nothing is due: one lookup in each index.
     pub(crate) fn fire_due_waits(&mut self) {
+        self.read_gate
+            .sample(std::time::Instant::now(), epoch_now_ms());
         self.run_due_wait_reads(std::time::Instant::now());
         self.run_due_run_checks(std::time::Instant::now());
         let now = epoch_now_ms();
@@ -484,10 +487,25 @@ impl App {
         }
     }
 
+    /// The host is going to sleep or has woken: reader waits read nothing until it is awake (073).
+    pub(crate) fn host_power_event(&mut self, event: crate::platform::HostPowerEvent) {
+        tracing::debug!(?event, "host power event for wait reads");
+        self.read_gate.power_event(event, std::time::Instant::now());
+    }
+
     /// Looks at each reader wait that is due: fires it when no read has landed within its
-    /// liveness window, and otherwise starts a read when its kind still has a reader.
+    /// liveness window, and otherwise starts a read when its kind still has a reader. While the
+    /// host sleeps or the network is getting back after a wake, looks are put off instead, and
+    /// the time does not count toward the liveness window.
     fn run_due_wait_reads(&mut self, now: std::time::Instant) {
         if self.wait_reads.next_due().is_none_or(|due| due > now) {
+            return;
+        }
+        if let Some(until) = self.read_gate.closed_until(now) {
+            for wait_id in self.wait_reads.take_due(now) {
+                self.wait_reads.excuse(wait_id, until);
+                self.wait_reads.reschedule(wait_id, until);
+            }
             return;
         }
         for wait_id in self.wait_reads.take_due(now) {
@@ -529,17 +547,21 @@ impl App {
                     &reader,
                     &format!("{}:{}", on.kind, on.target),
                 );
-                self.wait_reads.started(wait_id);
+                self.wait_reads.started(wait_id, now);
                 self.wait_reads.reschedule(wait_id, next);
             }
         }
     }
 
-    /// A read came back: records it on the wait, and settles the wait when the read says so.
+    /// A read came back: records it on the wait, and settles the wait when the read says so. A
+    /// failure that ran across a sleep, or landed while the host sleeps or the network is getting
+    /// back, counts as offline whatever the reader said.
     pub(in crate::app) fn wait_read_finished(&mut self, wait_id: u64, outcome: ReadOutcome) {
-        if !self.wait_reads.landed(wait_id, std::time::Instant::now()) {
+        let landed_at = std::time::Instant::now();
+        self.read_gate.sample(landed_at, epoch_now_ms());
+        let Some(started_at) = self.wait_reads.landed(wait_id, landed_at) else {
             return;
-        }
+        };
         let Some((until, on)) = self
             .state
             .waits
@@ -568,17 +590,24 @@ impl App {
                         .map(|why| WaitOutcome::Fired(format!("failed: {why}")))
                 }
             }
-            ReadOutcome::Failed(error) => {
-                let errors = self.state.waits.record_read(wait_id, now, Err(error));
-                let unreachable = errors.is_some_and(|errors| errors >= READ_ERROR_LIMIT);
-                if !unreachable {
-                    self.wait_reads
-                        .reread_soon(wait_id, std::time::Instant::now());
+            ReadOutcome::Failed(error, kind) => {
+                let offline = kind == FailureKind::Offline
+                    || self.read_gate.spanned_sleep(started_at)
+                    || self.read_gate.closed_until(landed_at).is_some();
+                let errors = self
+                    .state
+                    .waits
+                    .record_read(wait_id, now, Err((error, offline)));
+                let unreachable = errors.is_some_and(|errors| errors.source >= READ_ERROR_LIMIT);
+                if !unreachable && !self.wait_reads.reread_soon(wait_id, landed_at) && offline {
+                    self.back_off_offline_read(wait_id, &on.kind, landed_at);
                 }
                 unreachable.then(|| WaitOutcome::Fired(SOURCE_UNREACHABLE.to_owned()))
             }
             ReadOutcome::Refused(error) => {
-                self.state.waits.record_read(wait_id, now, Err(error));
+                self.state
+                    .waits
+                    .record_read(wait_id, now, Err((error, false)));
                 Some(WaitOutcome::Fired(SOURCE_REFUSED.to_owned()))
             }
         };
@@ -591,6 +620,21 @@ impl App {
             Some(WaitOutcome::Fired(reason)) => self.fire_wait(wait_id, now, reason),
             Some(WaitOutcome::Satisfied(reason)) => self.satisfy_wait(wait_id, now, reason),
             None => {}
+        }
+    }
+
+    /// After an offline failure the next read waits twice the interval, as far as the liveness
+    /// window leaves room for a read that runs to its timeout.
+    fn back_off_offline_read(&mut self, wait_id: u64, kind: &str, landed_at: std::time::Instant) {
+        let Some((_, reader)) = self.wait_reader_for(kind) else {
+            return;
+        };
+        let interval = std::time::Duration::from_millis(reader.interval_ms);
+        let room = liveness_window(interval)
+            .saturating_sub(READ_TIMEOUT + std::time::Duration::from_secs(5));
+        let delay = (interval * 2).min(room);
+        if delay > interval {
+            self.wait_reads.reschedule(wait_id, landed_at + delay);
         }
     }
 
@@ -730,8 +774,12 @@ impl App {
             _ => lines.push_str("last read: none landed\n"),
         }
         if wait.errors > 0 {
+            let offline = match wait.offline_errors {
+                0 => String::new(),
+                n => format!(" ({n} offline)"),
+            };
             lines.push_str(&format!(
-                "failed reads in a row: {}, last: {}\n",
+                "failed reads in a row: {}{offline}, last: {}\n",
                 wait.errors,
                 wait.last_error.as_deref().unwrap_or("unknown")
             ));
@@ -983,12 +1031,16 @@ fn wait_not_found(id: String, wait_id: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::SOURCE_UNREACHABLE;
     use crate::api::schema::{
         AgentStatus, EventData, EventKind, MessageKind, MessageSendParams, Method, PaneTarget,
         Request, TaskStatus, WaitCancelParams, WaitDecider, WaitDeclareParams, WaitExtendParams,
         WaitSourceInfo,
     };
-    use crate::app::wait_readers::{ReadOutcome, ORPHANED_LIVENESS_WINDOW};
+    use crate::app::wait_readers::{
+        liveness_window, FailureKind, ReadOutcome, ORPHANED_LIVENESS_WINDOW, READ_ERROR_LIMIT,
+        READ_TIMEOUT,
+    };
     use crate::app::wait_runs::RUN_CHECK_INTERVAL;
     use crate::app::waits::{epoch_now_ms, NewWait, WaitRecipient, WaitState};
     use crate::app::App;
@@ -2048,10 +2100,14 @@ mod tests {
             .as_u64()
             .unwrap();
 
-        f.app
-            .wait_read_finished(id, ReadOutcome::Failed("gh: 502".into()));
-        f.app
-            .wait_read_finished(id, ReadOutcome::Failed("gh: 502".into()));
+        f.app.wait_read_finished(
+            id,
+            ReadOutcome::Failed("gh: 502".into(), FailureKind::Source),
+        );
+        f.app.wait_read_finished(
+            id,
+            ReadOutcome::Failed("gh: 502".into(), FailureKind::Source),
+        );
         assert_eq!(f.app.state.waits.get(id).unwrap().errors, 2);
         f.app
             .wait_read_finished(id, ReadOutcome::Read("open".into(), None));
@@ -2061,8 +2117,10 @@ mod tests {
             "a read resets the run"
         );
         for _ in 0..3 {
-            f.app
-                .wait_read_finished(id, ReadOutcome::Failed("gh: not logged in".into()));
+            f.app.wait_read_finished(
+                id,
+                ReadOutcome::Failed("gh: not logged in".into(), FailureKind::Source),
+            );
         }
 
         assert_eq!(f.fired_to(id), (vec![WaitRecipient::Agent(lead)], false));
@@ -2089,6 +2147,172 @@ mod tests {
     }
 
     #[test]
+    fn offline_failures_leave_the_wait_live_and_degraded_until_a_read_lands() {
+        // 073: a laptop asleep or off the network spent READ_ERROR_LIMIT and woke the waiter
+        let mut f = fixture();
+        f.install_reader("pr");
+        let id = f.declare_read(Some("merged"))["result"]["wait"]["wait_id"]
+            .as_u64()
+            .unwrap();
+        let info = |f: &mut Fixture| {
+            f.call(Method::WaitGet(crate::api::schema::WaitTarget {
+                wait_id: id,
+            }))["result"]["wait"]
+                .clone()
+        };
+
+        for _ in 0..READ_ERROR_LIMIT + 2 {
+            f.app.wait_read_finished(
+                id,
+                ReadOutcome::Failed(
+                    "curl: (6) Could not resolve host".into(),
+                    FailureKind::Offline,
+                ),
+            );
+        }
+        f.app.wait_read_finished(
+            id,
+            ReadOutcome::Failed(
+                "the reader timed out after 30s".into(),
+                FailureKind::Offline,
+            ),
+        );
+        assert_eq!(
+            f.state(id),
+            WaitState::Live,
+            "offline failures never fire it"
+        );
+        let degraded = info(&mut f);
+        assert_eq!(degraded["errors"], 6);
+        assert_eq!(degraded["offline_errors"], 6);
+        assert_eq!(degraded["last_error"], "the reader timed out after 30s");
+
+        f.app
+            .wait_read_finished(id, ReadOutcome::Read("open".into(), None));
+        let normal = info(&mut f);
+        assert!(normal.get("errors").is_none(), "{normal}");
+        assert!(normal.get("offline_errors").is_none(), "{normal}");
+        assert!(normal.get("last_error").is_none(), "{normal}");
+        assert!(f.messages().is_empty(), "nobody was woken");
+        f.app.state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn source_errors_still_fire_through_offline_ones_in_the_same_run() {
+        let mut f = fixture();
+        f.make_lead_parent();
+        f.install_reader("pr");
+        let id = f.declare_read(Some("merged"))["result"]["wait"]["wait_id"]
+            .as_u64()
+            .unwrap();
+        let source = || ReadOutcome::Failed("404 Project Not Found".into(), FailureKind::Source);
+        let offline = || ReadOutcome::Failed("timed out".into(), FailureKind::Offline);
+        for outcome in [source(), offline(), source(), offline()] {
+            f.app.wait_read_finished(id, outcome);
+        }
+        assert_eq!(f.state(id), WaitState::Live);
+        f.app.wait_read_finished(id, source());
+
+        let wait = f.app.state.waits.get(id).unwrap();
+        assert!(
+            matches!(&wait.state, WaitState::Fired { reason, .. } if reason == SOURCE_UNREACHABLE)
+        );
+        assert_eq!((wait.errors, wait.offline_errors), (5, 2));
+        let body = f
+            .app
+            .state
+            .messages
+            .iter()
+            .next()
+            .unwrap()
+            .body
+            .clone()
+            .unwrap();
+        assert!(
+            body.contains("failed reads in a row: 5 (2 offline), last: 404 Project Not Found"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn an_offline_failure_puts_the_next_read_off_within_the_liveness_window() {
+        let mut f = fixture();
+        f.install_reader("pr");
+        let id = f.declare_read(Some("merged"))["result"]["wait"]["wait_id"]
+            .as_u64()
+            .unwrap();
+        f.app
+            .wait_read_finished(id, ReadOutcome::Read("open".into(), None));
+        let start = std::time::Instant::now();
+        f.app.wait_read_finished(
+            id,
+            ReadOutcome::Failed("timed out".into(), FailureKind::Offline),
+        );
+        let due = f.app.wait_reads.next_due().unwrap();
+        assert!(due >= start + READ_INTERVAL * 2, "backed off");
+        assert!(
+            due + READ_TIMEOUT < start + liveness_window(READ_INTERVAL),
+            "a read then still lands before the liveness window closes"
+        );
+    }
+
+    #[test]
+    fn a_sleeping_host_reads_nothing_and_its_sleep_does_not_count() {
+        use crate::platform::HostPowerEvent::*;
+        let mut f = fixture();
+        f.make_lead_parent();
+        f.install_reader("pr");
+        let id = f.declare_read(Some("merged"))["result"]["wait"]["wait_id"]
+            .as_u64()
+            .unwrap();
+        let start = std::time::Instant::now();
+        f.app.wait_reads.started(id, start);
+        f.app.read_gate.power_event(Suspend, start);
+
+        // Power Nap's DarkWakes: due looks come and go, none starts a read or fires the wait.
+        let started = f.reads_started().len();
+        let window = liveness_window(READ_INTERVAL);
+        let mut now = start;
+        for _ in 0..4 {
+            now += window;
+            f.app.run_due_wait_reads(now);
+        }
+        assert_eq!(
+            f.reads_started().len(),
+            started,
+            "no read during a DarkWake"
+        );
+        assert_eq!(
+            f.state(id),
+            WaitState::Live,
+            "time asleep is not a dead reader"
+        );
+
+        // The read in flight across the sleep fails as the source's; it still counts as offline.
+        f.app.read_gate.power_event(InteractiveResume, now);
+        f.app.wait_read_finished(
+            id,
+            ReadOutcome::Failed("curl: (7) Failed to connect".into(), FailureKind::Source),
+        );
+        assert_eq!(f.app.state.waits.get(id).unwrap().offline_errors, 1);
+
+        // The network gets its grace after the wake, then reads go on.
+        f.app.wait_reads.reschedule(id, now);
+        f.app
+            .run_due_wait_reads(now + std::time::Duration::from_secs(1));
+        assert_eq!(
+            f.reads_started().len(),
+            started,
+            "no read in the wake grace"
+        );
+        let after_grace = now + crate::app::wait_readers::WAKE_GRACE;
+        assert_eq!(f.app.wait_reads.next_due(), Some(after_grace));
+        f.app.run_due_wait_reads(after_grace);
+        assert_eq!(f.reads_started().len(), started + 1);
+        assert_eq!(f.state(id), WaitState::Live);
+    }
+
+    #[test]
     fn a_just_declared_wait_whose_read_fails_is_read_again_soon_until_a_read_lands() {
         // 113: one transient glab failure at declare time refused the wait; the interval is 5 min
         let mut f = fixture();
@@ -2104,8 +2328,10 @@ mod tests {
         f.app.fire_due_waits();
         assert!(!soon(&f), "a started read waits for the interval");
 
-        f.app
-            .wait_read_finished(id, ReadOutcome::Failed("glab: timeout".into()));
+        f.app.wait_read_finished(
+            id,
+            ReadOutcome::Failed("glab: timeout".into(), FailureKind::Source),
+        );
         assert!(soon(&f), "the first failed read is read again in seconds");
         f.app
             .wait_read_finished(id, ReadOutcome::Read("open".into(), None));
@@ -2113,8 +2339,10 @@ mod tests {
         f.app
             .wait_reads
             .reschedule(id, std::time::Instant::now() + READ_INTERVAL);
-        f.app
-            .wait_read_finished(id, ReadOutcome::Failed("glab: timeout".into()));
+        f.app.wait_read_finished(
+            id,
+            ReadOutcome::Failed("glab: timeout".into(), FailureKind::Source),
+        );
         assert!(
             !soon(&f),
             "once a read has landed, a failure waits for the interval"
@@ -2126,12 +2354,16 @@ mod tests {
             .unwrap();
         f.app.wait_reads.remove(id);
         for _ in 0..crate::app::wait_readers::QUICK_REREADS {
-            f.app
-                .wait_read_finished(fresh, ReadOutcome::Failed("glab: timeout".into()));
+            f.app.wait_read_finished(
+                fresh,
+                ReadOutcome::Failed("glab: timeout".into(), FailureKind::Source),
+            );
             assert!(soon(&f));
         }
-        f.app
-            .wait_read_finished(fresh, ReadOutcome::Failed("glab: timeout".into()));
+        f.app.wait_read_finished(
+            fresh,
+            ReadOutcome::Failed("glab: timeout".into(), FailureKind::Source),
+        );
         assert!(
             matches!(f.state(fresh), WaitState::Fired { ref reason, .. } if reason == "failed: source unreachable"),
             "the quick re-reads count toward the three failures"
@@ -2147,8 +2379,10 @@ mod tests {
             .unwrap();
         f.app.watch_live_wait_sources();
         f.app.fire_due_waits();
-        f.app
-            .wait_read_finished(id, ReadOutcome::Failed("glab: timeout".into()));
+        f.app.wait_read_finished(
+            id,
+            ReadOutcome::Failed("glab: timeout".into(), FailureKind::Source),
+        );
         assert!(f.app.wait_reads.next_due().is_some_and(|due| {
             due > std::time::Instant::now() + std::time::Duration::from_secs(60)
         }));

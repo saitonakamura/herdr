@@ -125,6 +125,14 @@ pub(crate) enum WaitState {
     },
 }
 
+/// A live reader wait's run of failed reads, after one more is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadErrors {
+    pub errors: u32,
+    /// The failures the source answered, which are what fire a wait as unreachable.
+    pub source: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Wait {
     pub id: u64,
@@ -151,6 +159,9 @@ pub(crate) struct Wait {
     pub last_state: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub errors: u32,
+    /// The offline failures among `errors`; a snapshot from before 073 has none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offline_errors: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// When the run's pid started, so a later process that reuses the pid is not taken for it.
@@ -210,6 +221,7 @@ impl Wait {
             last_ok_at_ms: self.last_ok_at_ms,
             last_state: self.last_state.clone(),
             errors: self.errors,
+            offline_errors: self.offline_errors,
             last_error: self.last_error.clone(),
         }
     }
@@ -441,6 +453,7 @@ impl WaitStore {
             last_ok_at_ms: None,
             last_state: None,
             errors: 0,
+            offline_errors: 0,
             last_error: None,
             run_start_token: new.run_start_token,
         };
@@ -516,13 +529,14 @@ impl WaitStore {
         self.get(id)
     }
 
-    /// Records a reader's answer on a live wait; returns the errors now in a row.
+    /// Records a reader's answer on a live wait, a failure with whether it was offline; returns the
+    /// failed reads now in a row, and how many of those the source answered.
     pub(crate) fn record_read(
         &mut self,
         id: u64,
         at_ms: u64,
-        read: Result<String, String>,
-    ) -> Option<u32> {
+        read: Result<String, (String, bool)>,
+    ) -> Option<ReadErrors> {
         if !self.get(id)?.is_live() {
             return None;
         }
@@ -531,14 +545,21 @@ impl WaitStore {
                 wait.last_ok_at_ms = Some(at_ms);
                 wait.last_state = Some(state);
                 wait.errors = 0;
+                wait.offline_errors = 0;
                 wait.last_error = None;
             }
-            Err(error) => {
+            Err((error, offline)) => {
                 wait.errors = wait.errors.saturating_add(1);
+                if offline {
+                    wait.offline_errors = wait.offline_errors.saturating_add(1);
+                }
                 wait.last_error = Some(error);
             }
         });
-        self.get(id).map(|wait| wait.errors)
+        self.get(id).map(|wait| ReadErrors {
+            errors: wait.errors,
+            source: wait.errors.saturating_sub(wait.offline_errors),
+        })
     }
 
     /// Marks a live wait satisfied: its source reached the state it waited for.
@@ -1032,6 +1053,34 @@ mod tests {
             serde_json::from_str::<WaitStore>("{}").unwrap(),
             WaitStore::default()
         );
+    }
+
+    #[test]
+    fn a_wait_saved_before_offline_errors_loads_with_none_and_saves_none_at_zero() {
+        let mut store = WaitStore::default();
+        let id = store.declare(new("1111aaaa", 10)).unwrap().id;
+        store.record_read(id, 11, Err(("gh: 502".into(), false)));
+        let json = serde_json::to_string(&store).unwrap();
+        assert!(json.contains(r#""errors":1"#), "{json}");
+        assert!(!json.contains("offline_errors"), "omitted at 0: {json}");
+        let restored: WaitStore = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.get(id).unwrap().offline_errors, 0);
+
+        let mut store = restored;
+        let errors = store.record_read(id, 12, Err(("timed out".into(), true)));
+        assert_eq!(
+            errors,
+            Some(ReadErrors {
+                errors: 2,
+                source: 1
+            })
+        );
+        let restored: WaitStore =
+            serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert_eq!(restored.get(id).unwrap().offline_errors, 1);
+        store.record_read(id, 13, Ok("open".into()));
+        let wait = store.get(id).unwrap();
+        assert_eq!((wait.errors, wait.offline_errors), (0, 0));
     }
 
     fn on_node(waiter: &str, node: &str) -> NewWait {

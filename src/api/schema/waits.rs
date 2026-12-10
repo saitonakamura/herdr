@@ -168,6 +168,10 @@ pub struct WaitInfo {
     /// Reader errors in a row.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub errors: u32,
+    /// How many of `errors` were offline: the reader could not reach anything. Only the others
+    /// fire a wait as `failed: source unreachable`; a successful read resets both.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offline_errors: u32,
     /// What the last failed read said, while errors run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,

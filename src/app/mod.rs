@@ -145,6 +145,8 @@ pub struct App {
     pub(crate) pending_worktree_remove_runtime_exits: HashMap<crate::layout::PaneId, usize>,
     /// When each live wait on a plugin reader's kind is next read.
     pub(crate) wait_reads: wait_readers::ReaderSchedule,
+    /// Whether the host is awake enough for those reads.
+    pub(crate) read_gate: wait_readers::ReadGate,
     /// When each live run wait next looks at its exit file and pid.
     pub(crate) wait_runs: wait_runs::RunSchedule,
     pub(crate) pending_worktree_remove_runtime_restores: HashMap<crate::layout::PaneId, u64>,
@@ -702,6 +704,7 @@ impl App {
             pending_api_worktree_remove_paths: HashMap::new(),
             pending_worktree_remove_runtime_exits: HashMap::new(),
             wait_reads: wait_readers::ReaderSchedule::default(),
+            read_gate: wait_readers::ReadGate::default(),
             wait_runs: wait_runs::RunSchedule::default(),
             pending_worktree_remove_runtime_restores: HashMap::new(),
             next_api_worktree_operation_id: 1,
